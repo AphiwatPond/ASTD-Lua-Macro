@@ -1,4 +1,9 @@
 --!strict
+-- RobotController (Client)
+-- วางไฟล์นี้เป็น LocalScript ใน StarterPlayer > StarterPlayerScripts
+-- ต้องมี RobotAdminServer (Script) อยู่ใน ServerScriptService ด้วย
+-- ฟีเจอร์ฝั่งเซิร์ฟเวอร์: ServerInvis / GodMode / Heal / GlobalHitAll / Bring / Freeze / Launch
+
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -7,13 +12,15 @@ local Lighting = game:GetService("Lighting")
 local Stats = game:GetService("Stats")
 local TweenService = game:GetService("TweenService")
 local Workspace = game:GetService("Workspace")
+local GuiService = game:GetService("GuiService")
 
 local LocalPlayer = Players.LocalPlayer
 if not LocalPlayer then
 	error("Robot Controller must run from a LocalScript on the client.")
 end
 
--- ใส่ UserId ของนายให้ตรงกับไฟล์ Server (ปล่อยว่าง {} = เห็นทุกคนตอนเทสต์)
+-- ใส่ UserId ของคุณและเพื่อนที่อนุญาตให้ใช้เมนู (ปล่อยว่าง {} = ทุกคนในเซิร์ฟเวอร์)
+-- ต้องตรงกับ ALLOWED_USER_IDS ในไฟล์ RobotAdminServer
 local ALLOWED_USER_IDS: { number } = {}
 if #ALLOWED_USER_IDS > 0 and table.find(ALLOWED_USER_IDS, LocalPlayer.UserId) == nil then
 	return
@@ -21,6 +28,7 @@ end
 
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 local AdminRemote: RemoteEvent? = nil
+local lastRemoteWarn = 0
 task.spawn(function()
 	local found = ReplicatedStorage:WaitForChild("RobotAdminRemote", 8)
 	if found and found:IsA("RemoteEvent") then
@@ -36,6 +44,7 @@ end
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "RobotControlGUI"
 ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.Parent = PlayerGui
 
@@ -164,6 +173,12 @@ local LangText: { [Language]: Dictionary } = {
 		BindBot = "Toggle Bot",
 		BindAim = "Toggle Lock-On",
 		BindEsp = "Toggle ESP",
+		PressKey = "PRESS A KEY...",
+		BtnTp = "TP",
+		BtnSpec = "Spec",
+		BtnBring = "Bring",
+		BtnFreeze = "Freeze",
+		BtnLaunch = "Launch",
 		MonitorSummary = "Live feature status",
 		MonitorHint = "FPS / Ping HUD refreshes twice per second.",
 		Fly = "Fly",
@@ -231,6 +246,10 @@ local LangText: { [Language]: Dictionary } = {
 		FlyPlaceholder = "Fly Speed (e.g. 60)",
 		WalkPlaceholder = "WalkSpeed (e.g. 32)",
 		JumpPlaceholder = "JumpPower (e.g. 85)",
+		NoServerRemote = "RobotAdminServer is not installed in ServerScriptService.",
+		KeyBound = "Key bound",
+		BotNoCharacter = "No character found for Bot.",
+		BotNoWaypoint = "Save at least 1 Waypoint before starting Bot.",
 	},
 	TH = {
 		Title = "ควบคุมโรบอท v3.0",
@@ -254,6 +273,12 @@ local LangText: { [Language]: Dictionary } = {
 		BindBot = "เริ่ม / หยุดบอท",
 		BindAim = "เปิด / ปิดล็อกเป้า",
 		BindEsp = "เปิด / ปิดมองคน (ESP)",
+		PressKey = "กดปุ่ม...",
+		BtnTp = "วาร์ป",
+		BtnSpec = "ส่อง",
+		BtnBring = "ดึง",
+		BtnFreeze = "แช่แข็ง",
+		BtnLaunch = "ดีดฟ้า",
 		MonitorSummary = "สถานะการทำงานปัจจุบัน",
 		MonitorHint = "ค่า FPS / Ping อัปเดตทุกครึ่งวินาที",
 		Fly = "บิน",
@@ -321,6 +346,10 @@ local LangText: { [Language]: Dictionary } = {
 		FlyPlaceholder = "ความเร็วบิน (เช่น 60)",
 		WalkPlaceholder = "ความเร็ววิ่ง (เช่น 32)",
 		JumpPlaceholder = "แรงกระโดด (เช่น 85)",
+		NoServerRemote = "ยังไม่ได้วาง RobotAdminServer ใน ServerScriptService",
+		KeyBound = "ตั้งปุ่มลัดแล้ว",
+		BotNoCharacter = "ไม่พบตัวละครสำหรับบอท",
+		BotNoWaypoint = "กรุณาบันทึก Waypoint อย่างน้อย 1 จุดก่อน",
 	},
 }
 
@@ -383,7 +412,8 @@ local DefaultKeybinds: { [KeybindAction]: Enum.KeyCode } = {
 local Keybinds: { [KeybindAction]: Enum.KeyCode } = table.clone(DefaultKeybinds)
 local waitingForBind: KeybindAction? = nil
 local suppressNotifications = false
-local isTouchDevice = UserInputService.TouchEnabled
+-- กันมือถือ/เครื่องที่มีคีย์บอร์ดจริงไม่ให้ปุ่มทัชขึ้นทับ
+local isTouchDevice = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
 
 local function tr(key: string): string
 	local dictionary: Dictionary = LangText[State.Lang]
@@ -535,7 +565,8 @@ local antiAfkConn: RBXScriptConnection? = nil
 local perfConn: RBXScriptConnection? = nil
 local viewportConn: RBXScriptConnection? = nil
 local charToolAddedConn: RBXScriptConnection? = nil
-local activeToolConn: RBXScriptConnection? = nil
+local spectateConn: RBXScriptConnection? = nil
+local toolConns: { [Tool]: RBXScriptConnection } = {}
 
 local savedWalkSpeed: number? = nil
 local savedUseJumpPower: boolean? = nil
@@ -564,13 +595,13 @@ local savedLighting = {
 	EnvironmentDiffuseScale = Lighting.EnvironmentDiffuseScale,
 }
 
--- ลากย้าย UI รองรับ Multi-touch
-local function makeDraggable(handle: GuiObject, target: GuiObject): () -> boolean
+-- ลากย้าย UI รองรับ Multi-touch (และชดเชย UIScale ให้ลากตามนิ้ว/เมาส์พอดี)
+local function makeDraggable(handle: GuiObject, target: GuiObject, getScale: (() -> number)?): () -> boolean
 	local dragging = false
 	local moved = false
 	local activeTouch: InputObject? = nil
-	local dragStart: Vector3? = nil
-	local startPos: UDim2? = nil
+	local dragStart: Vector3 = Vector3.zero
+	local startPos: UDim2 = target.Position
 	handle.Active = true
 
 	trackConn(handle.InputBegan:Connect(function(input)
@@ -594,12 +625,10 @@ local function makeDraggable(handle: GuiObject, target: GuiObject): () -> boolea
 		end
 		dragging = false
 		activeTouch = nil
-		dragStart = nil
-		startPos = nil
 	end))
 
 	trackConn(UserInputService.InputChanged:Connect(function(input)
-		if not dragging or not dragStart or not startPos then return end
+		if not dragging then return end
 		if activeTouch ~= nil then
 			if input ~= activeTouch then return end
 		elseif input.UserInputType ~= Enum.UserInputType.MouseMovement then
@@ -609,11 +638,18 @@ local function makeDraggable(handle: GuiObject, target: GuiObject): () -> boolea
 		if delta.Magnitude > 7 then
 			moved = true
 		end
+		local scale = 1
+		if getScale then
+			local ok, value = pcall(getScale)
+			if ok and type(value) == "number" and value > 0.01 then
+				scale = value
+			end
+		end
 		target.Position = UDim2.new(
 			startPos.X.Scale,
-			startPos.X.Offset + delta.X,
+			startPos.X.Offset + delta.X / scale,
 			startPos.Y.Scale,
-			startPos.Y.Offset + delta.Y
+			startPos.Y.Offset + delta.Y / scale
 		)
 	end))
 
@@ -674,11 +710,11 @@ local function setCrosshairColor(color: Color3)
 	end
 end
 
--- FPS & Ping HUD
+-- FPS & Ping HUD (ขยับลงมาไม่ให้ทับท็อปบาร์ Roblox)
 local PerfLabel = Instance.new("TextLabel")
 PerfLabel.Name = "PerfLabel"
 PerfLabel.Size = UDim2.new(0, 182, 0, 28)
-PerfLabel.Position = UDim2.new(0, 14, 0, 14)
+PerfLabel.Position = UDim2.new(0, 14, 0, 56)
 PerfLabel.BackgroundColor3 = Color3.fromRGB(16, 20, 28)
 PerfLabel.BackgroundTransparency = 0.12
 PerfLabel.Text = "FPS: -- | PING: -- ms"
@@ -686,13 +722,14 @@ PerfLabel.TextColor3 = Color3.fromRGB(120, 235, 175)
 PerfLabel.Font = Enum.Font.Code
 PerfLabel.TextSize = 12
 PerfLabel.Active = true
+PerfLabel.ZIndex = 10
 PerfLabel.Parent = ScreenGui
 Instance.new("UICorner", PerfLabel).CornerRadius = UDim.new(0, 7)
 local PerfStroke = Instance.new("UIStroke", PerfLabel)
 PerfStroke.Color = Color3.fromRGB(55, 75, 95)
 PerfStroke.Thickness = 1
 local PerfScale = Instance.new("UIScale", PerfLabel)
-makeDraggable(PerfLabel, PerfLabel)
+makeDraggable(PerfLabel, PerfLabel, function() return PerfScale.Scale end)
 
 -- ปุ่มทัชสำหรับมือถือ (Fly Up/Down, Lock-On, Hit-All)
 local MobileFlyControls = Instance.new("Frame")
@@ -727,12 +764,13 @@ end
 local FlyUpBtn = makeMobileHoldBtn(MobileFlyControls, UDim2.new(0, 0, 0, 0), UDim2.new(1, 0, 0, 60), "▲\n" .. tr("FlyUp"))
 local FlyDownBtn = makeMobileHoldBtn(MobileFlyControls, UDim2.new(0, 0, 0, 72), UDim2.new(1, 0, 0, 60), "▼\n" .. tr("FlyDown"))
 
-local MobileAimBtn = makeMobileHoldBtn(ScreenGui, UDim2.new(1, -92, 0.52, -31), UDim2.new(0, 64, 0, 64), "◎\n" .. tr("AimHoldBtn"))
-MobileAimBtn.AnchorPoint = Vector2.new(1, 0)
+-- วาง Aim / HitAll ไว้ซ้ายของปุ่มบิน ลูกศรจะได้ไม่ทับกัน
+local MobileAimBtn = makeMobileHoldBtn(ScreenGui, UDim2.new(1, -92, 0.52, -36), UDim2.new(0, 64, 0, 64), "◎\n" .. tr("AimHoldBtn"))
+MobileAimBtn.AnchorPoint = Vector2.new(1, 0.5)
 MobileAimBtn.Visible = false
 
-local MobileHitAllBtn = makeMobileHoldBtn(ScreenGui, UDim2.new(1, -92, 0.52, 42), UDim2.new(0, 64, 0, 56), "⚡\n" .. tr("HitAllBtn"))
-MobileHitAllBtn.AnchorPoint = Vector2.new(1, 0)
+local MobileHitAllBtn = makeMobileHoldBtn(ScreenGui, UDim2.new(1, -92, 0.52, 36), UDim2.new(0, 64, 0, 56), "⚡\n" .. tr("HitAllBtn"))
+MobileHitAllBtn.AnchorPoint = Vector2.new(1, 0.5)
 MobileHitAllBtn.Visible = false
 
 local function bindHoldButton(btn: TextButton, onChange: (boolean) -> ())
@@ -766,6 +804,7 @@ MainFrame.Size = UDim2.new(0, 680, 0, 480)
 MainFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
 MainFrame.BackgroundColor3 = Color3.fromRGB(15, 20, 30)
 MainFrame.BorderSizePixel = 0
+MainFrame.ZIndex = 10
 MainFrame.Parent = ScreenGui
 Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 14)
 
@@ -781,7 +820,7 @@ TopBar.BackgroundColor3 = Color3.fromRGB(23, 31, 45)
 TopBar.BorderSizePixel = 0
 TopBar.Parent = MainFrame
 Instance.new("UICorner", TopBar).CornerRadius = UDim.new(0, 14)
-makeDraggable(TopBar, MainFrame)
+makeDraggable(TopBar, MainFrame, function() return MainScale.Scale end)
 
 local Title = Instance.new("TextLabel")
 Title.Size = UDim2.new(1, -160, 1, 0)
@@ -838,6 +877,7 @@ MiniButton.TextColor3 = Color3.fromRGB(125, 205, 255)
 MiniButton.Font = Enum.Font.GothamBold
 MiniButton.TextSize = 12
 MiniButton.Visible = false
+MiniButton.ZIndex = 10
 MiniButton.Parent = ScreenGui
 Instance.new("UICorner", MiniButton).CornerRadius = UDim.new(0, 9)
 local MiniStroke = Instance.new("UIStroke", MiniButton)
@@ -877,7 +917,7 @@ local function makeTabBtn(index: number, name: string): TextButton
 	btn.BackgroundColor3 = Color3.fromRGB(20, 27, 40)
 	btn.Text = name
 	btn.TextColor3 = Color3.fromRGB(160, 174, 196)
-	btn.Font = Enum.Font.GothamSemibold
+	btn.Font = Enum.Font.GothamMedium
 	btn.TextSize = 11
 	btn.TextXAlignment = Enum.TextXAlignment.Left
 	btn.AutoButtonColor = false
@@ -1226,14 +1266,30 @@ local logPad = Instance.new("UIPadding", LogLabel)
 logPad.PaddingLeft = UDim.new(0, 10)
 logPad.PaddingRight = UDim.new(0, 10)
 
--- Responsive Scale สำหรับมือถือ/คอม
+-- Responsive Scale สำหรับมือถือ/คอม (หลบแถบท็อปบาร์ Roblox ด้านบน)
+local function getTopbarInsetY(): number
+	local ok, topLeft = pcall(function()
+		return GuiService:GetGuiInset()
+	end)
+	if ok and typeof(topLeft) == "Vector2" then
+		return math.max(0, topLeft.Y)
+	end
+	return 0
+end
+
 local function updateResponsiveScale()
 	local cam = Workspace.CurrentCamera
 	if not cam then return end
 	local vp = cam.ViewportSize
 	if vp.X <= 0 or vp.Y <= 0 then return end
-	local fitScale = math.min((vp.X - 20) / 680, (vp.Y - 20) / 480)
-	MainScale.Scale = math.clamp(fitScale, 0.45, 1)
+	local topInset = getTopbarInsetY()
+	local availableH = math.max(120, vp.Y - topInset - 10)
+	local fitScale = math.min((vp.X - 20) / 680, availableH / 480)
+	MainScale.Scale = math.clamp(fitScale, 0.38, 1)
+	MainFrame.Position = UDim2.new(0.5, 0, 0, math.floor(topInset + (vp.Y - topInset) * 0.5))
+	MiniButton.Position = UDim2.new(0.5, 0, 0, math.floor(topInset + 8))
+	PerfLabel.Position = UDim2.new(0, 14, 0, math.floor(topInset + 6))
+	NotificationHolder.Position = UDim2.new(1, -14, 0, math.floor(topInset + 8))
 	local hudScale = if vp.X < 750 or vp.Y < 450 then 0.85 else 1
 	NotificationScale.Scale = hudScale
 	PerfScale.Scale = hudScale
@@ -1263,17 +1319,29 @@ end
 
 -- ส่งคำสั่งไป Server Script
 local function fireAdmin(action: string, payload: any?): boolean
-	if not AdminRemote then
+	if not AdminRemote or not AdminRemote.Parent then
+		AdminRemote = nil
 		local found = ReplicatedStorage:FindFirstChild("RobotAdminRemote")
 		if found and found:IsA("RemoteEvent") then
 			AdminRemote = found
 		end
 	end
-	if not AdminRemote then
-		setLog("ยังไม่ได้วาง RobotAdminServer ใน ServerScriptService", "warning")
+	local remote = AdminRemote
+	if not remote then
+		local now = os.clock()
+		if (now - lastRemoteWarn) > 3 then
+			lastRemoteWarn = now
+			setLog(tr("NoServerRemote"), "warning")
+		end
 		return false
 	end
-	AdminRemote:FireServer(action, payload)
+	local ok = pcall(function()
+		remote:FireServer(action, payload)
+	end)
+	if not ok then
+		AdminRemote = nil
+		return false
+	end
 	return true
 end
 
@@ -1385,6 +1453,9 @@ local function refreshLanguageUI()
 	AimNpcBtn.Text = tr("AimNpc") .. ": " .. onOff(State.AimIncludeNPCs)
 	AimNpcBtn.BackgroundColor3 = State.AimIncludeNPCs and activeColor or idleColor
 	AimApplyBtn.Text = tr("AimApply")
+	AimFovBox.PlaceholderText = tr("AimFovPlaceholder")
+	AimSmoothBox.PlaceholderText = tr("AimSmoothPlaceholder")
+	HitAllDmgBox.PlaceholderText = tr("HitAllDmgPlaceholder")
 
 	EspToggleBtn.Text = tr("Esp") .. ": " .. onOff(State.EspEnabled)
 	EspToggleBtn.BackgroundColor3 = State.EspEnabled and activeColor or idleColor
@@ -1418,6 +1489,7 @@ local function refreshLanguageUI()
 	FullbrightBtn.Text = tr("Fullbright") .. ": " .. onOff(State.FullbrightEnabled)
 	FullbrightBtn.BackgroundColor3 = State.FullbrightEnabled and activeColor or idleColor
 	FovApplyBtn.Text = tr("ApplyFov")
+	FovBox.PlaceholderText = tr("FovPlaceholder")
 	for _, key in ipairs({ "A", "B", "C" }) do
 		wpSaveButtons[key].Text = tr("SaveWP") .. " " .. key
 		wpGoButtons[key].Text = tr("GoWP") .. " " .. key
@@ -1444,7 +1516,7 @@ local function refreshLanguageUI()
 	for _, actionId in ipairs(keybindOrder) do
 		bindNameLabels[actionId].Text = tr(bindTextKeys[actionId])
 		bindButtons[actionId].Text = if waitingForBind == actionId
-			then "PRESS A KEY..."
+			then tr("PressKey")
 			else tostring(Keybinds[actionId]):gsub("Enum.KeyCode%.", "")
 	end
 	KeybindsResetBtn.Text = tr("KeybindReset")
@@ -1455,6 +1527,9 @@ local function refreshLanguageUI()
 	ThemeBtn.Text = tr("Theme") .. ": " .. State.Theme
 	TransparencyBtn.Text = tr("Transparency") .. ": " .. tostring(math.round(State.UiTransparency * 100)) .. "%"
 	DisableAllBtn.Text = tr("DisableAll")
+	FlySpeedBox.PlaceholderText = tr("FlyPlaceholder")
+	WalkSpeedBox.PlaceholderText = tr("WalkPlaceholder")
+	JumpPowerBox.PlaceholderText = tr("JumpPlaceholder")
 
 	switchTab(State.ActiveTab)
 end
@@ -1470,10 +1545,35 @@ local function getHumanoid(character: Model?): Humanoid?
 	return if h and h:IsA("Humanoid") then h else nil
 end
 
+-- รอ Humanoid แบบมี timeout (ใช้ตอนผู้เล่นเป้าหมายเกิดใหม่/กำลังโหลดตัวละคร)
+local function getOrWaitHumanoid(character: Model): Humanoid?
+	local hum = getHumanoid(character)
+	if hum then return hum end
+	local waited = character:WaitForChild("Humanoid", 5)
+	return if waited and waited:IsA("Humanoid") then waited else nil
+end
+
 local function getRootPart(character: Model?): BasePart?
 	if not character then return nil end
 	local r = character:FindFirstChild("HumanoidRootPart")
 	return if r and r:IsA("BasePart") then r else nil
+end
+
+-- สแกนหา NPC ในทุก Model/Folder (จำกัดความลึกกันสแกนหนักเกินไป)
+local NPC_SCAN_MAX_DEPTH = 8
+local function scanNpcContainer(container: Instance, depth: number?)
+	local currentDepth = depth or 0
+	if currentDepth > NPC_SCAN_MAX_DEPTH then return end
+	for _, child in ipairs(container:GetChildren()) do
+		if child:IsA("Model") and child:FindFirstChildOfClass("Humanoid") then
+			if child ~= LocalPlayer.Character
+				and Players:GetPlayerFromCharacter(child) == nil then
+				table.insert(cachedNpcs, child)
+			end
+		elseif child:IsA("Folder") or child:IsA("Model") or child:IsA("Configuration") then
+			scanNpcContainer(child, currentDepth + 1)
+		end
+	end
 end
 
 local function refreshNpcCache(force: boolean?)
@@ -1481,25 +1581,7 @@ local function refreshNpcCache(force: boolean?)
 	if not force and (now - lastNpcScanTime) < 1.0 then return end
 	lastNpcScanTime = now
 	table.clear(cachedNpcs)
-
-	for _, child in ipairs(Workspace:GetChildren()) do
-		if child:IsA("Model") then
-			if child ~= LocalPlayer.Character
-				and Players:GetPlayerFromCharacter(child) == nil
-				and child:FindFirstChildOfClass("Humanoid") then
-				table.insert(cachedNpcs, child)
-			end
-		elseif child:IsA("Folder") then
-			for _, sub in ipairs(child:GetChildren()) do
-				if sub:IsA("Model")
-					and sub ~= LocalPlayer.Character
-					and Players:GetPlayerFromCharacter(sub) == nil
-					and sub:FindFirstChildOfClass("Humanoid") then
-					table.insert(cachedNpcs, sub)
-				end
-			end
-		end
-	end
+	scanNpcContainer(Workspace)
 end
 
 -- Lighting Sync
@@ -1553,19 +1635,31 @@ bindHoldButton(MobileHitAllBtn, function(pressed)
 end)
 
 -- ผูกกับปืน (Tool.Activated) อัตโนมัติทั้ง PC และมือถือ
+local function clearToolConns()
+	for _, conn in pairs(toolConns) do
+		if conn.Connected then
+			conn:Disconnect()
+		end
+	end
+	table.clear(toolConns)
+end
+
 local function bindCharacterTools(character: Model)
 	charToolAddedConn = disconnectConnection(charToolAddedConn)
-	activeToolConn = disconnectConnection(activeToolConn)
+	clearToolConns()
 
 	local function hookTool(child: Instance)
 		if child:IsA("Tool") then
-			activeToolConn = disconnectConnection(activeToolConn)
+			local existing = toolConns[child]
+			if existing and existing.Connected then
+				return
+			end
 			local c = child.Activated:Connect(function()
-				if State.HitAllEnabled then
+				if not cleanedUp and State.HitAllEnabled then
 					triggerGlobalHitAll()
 				end
 			end)
-			activeToolConn = c
+			toolConns[child] = c
 			trackConn(c)
 		end
 	end
@@ -1686,8 +1780,8 @@ local function updateEspFrame()
 	local cam = Workspace.CurrentCamera
 	local localRoot = getRootPart(getCharacter())
 	local originPos = if localRoot then localRoot.Position elseif cam then cam.CFrame.Position else Vector3.zero
-	local guiSize = ScreenGui.AbsoluteSize
-	local tracerOrigin = Vector2.new(guiSize.X * 0.5, guiSize.Y)
+	local viewportSize = if cam then cam.ViewportSize else ScreenGui.AbsoluteSize
+	local tracerOrigin = Vector2.new(viewportSize.X * 0.5, viewportSize.Y)
 
 	local activeTargets: { [Model]: EspTargetInfo } = {}
 
@@ -1821,8 +1915,13 @@ end
 -- =========================
 -- ระบบ Players Tab (TP / Spectate / Bring / Freeze / Launch)
 -- =========================
+local function clearSpectateConn()
+	spectateConn = disconnectConnection(spectateConn)
+end
+
 local function stopSpectate(silent: boolean?)
 	State.SpectateUserId = nil
+	clearSpectateConn()
 	local cam = Workspace.CurrentCamera
 	local myHum = getHumanoid(getCharacter())
 	if cam and myHum then
@@ -1845,7 +1944,21 @@ local function spectatePlayer(target: Player)
 		return
 	end
 	State.SpectateUserId = target.UserId
+	clearSpectateConn()
 	cam.CameraSubject = hum
+	local conn = target.CharacterAdded:Connect(function(newChar)
+		task.spawn(function()
+			local newHum = getOrWaitHumanoid(newChar)
+			if State.SpectateUserId ~= target.UserId then return end
+			if not newHum or newHum.Health <= 0 then return end
+			local currentCam = Workspace.CurrentCamera
+			if currentCam then
+				currentCam.CameraSubject = newHum
+			end
+		end)
+	end)
+	spectateConn = conn
+	trackConn(conn)
 	setLog("กำลังส่องกล้อง: " .. target.DisplayName, "success")
 end
 
@@ -1904,18 +2017,18 @@ local function rebuildPlayerList()
 				b.TextSize = 11
 				b.Parent = row
 				Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
-				b.Activated:Connect(cb)
+				b.Activated:Connect(function() cb() end)
 			end
 
-			miniBtn(1, "TP", Color3.fromRGB(40, 95, 155), function() teleportToPlayer(other) end)
-			miniBtn(2, "Spec", Color3.fromRGB(58, 78, 118), function() spectatePlayer(other) end)
-			miniBtn(3, "Bring", Color3.fromRGB(38, 132, 95), function()
+			miniBtn(1, tr("BtnTp"), Color3.fromRGB(40, 95, 155), function() teleportToPlayer(other) end)
+			miniBtn(2, tr("BtnSpec"), Color3.fromRGB(58, 78, 118), function() spectatePlayer(other) end)
+			miniBtn(3, tr("BtnBring"), Color3.fromRGB(38, 132, 95), function()
 				if fireAdmin("Bring", other.UserId) then setLog("ดึง " .. other.DisplayName .. " มาแล้ว", "success") end
 			end)
-			miniBtn(4, "Freeze", Color3.fromRGB(165, 112, 42), function()
+			miniBtn(4, tr("BtnFreeze"), Color3.fromRGB(165, 112, 42), function()
 				if fireAdmin("Freeze", other.UserId) then setLog("สลับแช่แข็ง " .. other.DisplayName, "warning") end
 			end)
-			miniBtn(5, "Launch", Color3.fromRGB(168, 52, 68), function()
+			miniBtn(5, tr("BtnLaunch"), Color3.fromRGB(168, 52, 68), function()
 				if fireAdmin("Launch", other.UserId) then setLog("ดีด " .. other.DisplayName .. " ขึ้นฟ้า!", "success") end
 			end)
 		end
@@ -1942,7 +2055,7 @@ trackConn(Players.PlayerRemoving:Connect(function(plr)
 end))
 
 -- =========================
--- ระบบ Lock-On (คลิกขวาหันอิสระ / คลิกซ้ายล็อกเฉพาะในวง + ยิงโดนทั้งแมพ)
+-- ระบบ Lock-On (คลิกซ้ายล็อกเฉพาะในวง + ยิงโดนทั้งแมพ)
 -- =========================
 local AIM_BIND_NAME = "RobotLockOnCamera"
 
@@ -1965,6 +2078,7 @@ trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 			local params = RaycastParams.new()
 			params.FilterType = Enum.RaycastFilterType.Exclude
 			params.FilterDescendantsInstances = { char }
+			params.IgnoreWater = true
 			local res = Workspace:Raycast(ray.Origin, ray.Direction * 1500, params)
 			if res then
 				char:PivotTo(CFrame.new(res.Position + Vector3.new(0, 3.2, 0)))
@@ -1998,9 +2112,10 @@ local function isPartVisible(cam: Camera, targetChar: Model, targetPart: BasePar
 end
 
 local function findBestAimTarget(cam: Camera): BasePart?
-	local center = ScreenGui.AbsoluteSize * 0.5
+	-- WorldToScreenPoint ใช้พิกัด viewport จึงเทียบกับกลาง viewport โดยตรง
+	local center = cam.ViewportSize * 0.5
 	if center.X <= 0 or center.Y <= 0 then
-		center = cam.ViewportSize * 0.5
+		center = ScreenGui.AbsoluteSize * 0.5
 	end
 	local bestPart: BasePart? = nil
 	local bestDist = State.AimFov
@@ -2197,7 +2312,7 @@ local function startFly(): boolean
 	MobileFlyControls.Visible = isTouchDevice
 
 	local conn = RunService.RenderStepped:Connect(function()
-		if not State.FlyEnabled or not flyBodyVelocity or not flyBodyGyro then return end
+		if not State.FlyEnabled or bv.Parent ~= root or bg.Parent ~= root then return end
 		local currentChar = getCharacter()
 		local currentRoot = getRootPart(currentChar)
 		local currentHum = getHumanoid(currentChar)
@@ -2233,8 +2348,8 @@ local function startFly(): boolean
 		if direction.Magnitude > 0 then
 			direction = direction.Unit * State.FlySpeed
 		end
-		flyBodyVelocity.Velocity = direction
-		flyBodyGyro.CFrame = cam.CFrame
+		bv.Velocity = direction
+		bg.CFrame = cam.CFrame
 	end)
 	flyConn = conn
 	trackConn(conn)
@@ -2439,18 +2554,21 @@ end
 local function applyClayToInstance(instance: Instance)
 	local localChar = LocalPlayer.Character
 	if localChar and instance:IsDescendantOf(localChar) then return end
+	if instance:IsA("Terrain") then return end
 	if instance:IsA("BasePart") then
 		if savedParts[instance] == nil then
 			savedParts[instance] = { Material = instance.Material, Reflectance = instance.Reflectance, CastShadow = instance.CastShadow }
 		end
-		instance.Material = Enum.Material.SmoothPlastic
-		instance.Reflectance = 0
-		instance.CastShadow = false
-	elseif instance:IsA("Decal") then
-		if savedClayDecals[instance] == nil then savedClayDecals[instance] = instance.Transparency end
-		instance.Transparency = 1
+		pcall(function()
+			instance.Material = Enum.Material.SmoothPlastic
+			instance.Reflectance = 0
+			instance.CastShadow = false
+		end)
 	elseif instance:IsA("Texture") then
 		if savedTextures[instance] == nil then savedTextures[instance] = instance.Transparency end
+		instance.Transparency = 1
+	elseif instance:IsA("Decal") then
+		if savedClayDecals[instance] == nil then savedClayDecals[instance] = instance.Transparency end
 		instance.Transparency = 1
 	elseif instance:IsA("Atmosphere") then
 		if savedAtmospheres[instance] == nil then savedAtmospheres[instance] = instance.Density end
@@ -2459,7 +2577,7 @@ local function applyClayToInstance(instance: Instance)
 		or instance:IsA("Beam") or instance:IsA("Smoke") or instance:IsA("Fire") or instance:IsA("Sparkles") then
 		local dyn = instance :: any
 		if savedEffects[instance] == nil then savedEffects[instance] = dyn.Enabled end
-		dyn.Enabled = false
+		pcall(function() dyn.Enabled = false end)
 	end
 end
 
@@ -2468,11 +2586,15 @@ local function restoreClayGraphics()
 	clayLightingConn = disconnectConnection(clayLightingConn)
 	for part, props in pairs(savedParts) do
 		if part.Parent then
-			part.Material = props.Material; part.Reflectance = props.Reflectance; part.CastShadow = props.CastShadow
+			pcall(function()
+				part.Material = props.Material
+				part.Reflectance = props.Reflectance
+				part.CastShadow = props.CastShadow
+			end)
 		end
 	end
-	for dec, t in pairs(savedClayDecals) do if dec.Parent then dec.Transparency = t end end
-	for tex, t in pairs(savedTextures) do if tex.Parent then tex.Transparency = t end end
+	for dec, t in pairs(savedClayDecals) do if dec.Parent then pcall(function() dec.Transparency = t end) end end
+	for tex, t in pairs(savedTextures) do if tex.Parent then pcall(function() tex.Transparency = t end) end end
 	for fx, en in pairs(savedEffects) do if fx.Parent then pcall(function() (fx :: any).Enabled = en end) end end
 	for atm, d in pairs(savedAtmospheres) do if atm.Parent then pcall(function() atm.Density = d end) end end
 	table.clear(savedParts); table.clear(savedClayDecals); table.clear(savedTextures)
@@ -2586,8 +2708,8 @@ local function startBot()
 	applyBotDelay(true)
 	local hasWp = false
 	for _, key in ipairs(waypointOrder) do if State.Waypoints[key] then hasWp = true; break end end
-	if not hasWp then setLog("กรุณาบันทึก Waypoint อย่างน้อย 1 จุดก่อน", "warning"); return end
-	if not getHumanoid(getCharacter()) then return end
+	if not hasWp then setLog(tr("BotNoWaypoint"), "warning"); return end
+	if not getHumanoid(getCharacter()) then setLog(tr("BotNoCharacter"), "warning"); return end
 
 	State.BotEnabled = true
 	botSessionId += 1
@@ -2608,7 +2730,7 @@ local function startBot()
 						local t0 = os.clock()
 						while State.BotEnabled and botSessionId == thisSession
 							and root.Parent and (root.Position - target.Position).Magnitude > 3
-							and os.clock() - t0 < 8 do
+							and os.clock() - t0 < 20 do
 							task.wait(0.1)
 						end
 					end
@@ -2682,6 +2804,9 @@ local function disableAllFeatures()
 	setPerfHudEnabled(false)
 	stopBot()
 	resetFov()
+	aimFireHeld = false
+	aimTouchHold = false
+	hitAllTouchHold = false
 	updateAimVisuals()
 	suppressNotifications = false
 	refreshLanguageUI()
@@ -2695,23 +2820,39 @@ local function cleanupAll()
 	State.BotEnabled = false
 	State.AimEnabled = false
 	State.HitAllEnabled = false
+	aimFireHeld = false
+	aimTouchHold = false
+	hitAllTouchHold = false
 	stopAimLoopIfUnused()
 	State.EspEnabled = false
 	clearAllEsp()
 	stopSpectate(true)
-	if State.ServerInvisEnabled and AdminRemote then AdminRemote:FireServer("ServerInvis", false) end
-	if State.GodModeEnabled and AdminRemote then AdminRemote:FireServer("GodMode", false) end
+	if State.ServerInvisEnabled and AdminRemote then
+		pcall(function()
+			if AdminRemote then AdminRemote:FireServer("ServerInvis", false) end
+		end)
+	end
+	if State.GodModeEnabled and AdminRemote then
+		pcall(function()
+			if AdminRemote then AdminRemote:FireServer("GodMode", false) end
+		end)
+	end
 	State.FlyEnabled = false
 	stopFly()
 	setSpeedEnabled(false)
 	setJumpEnabled(false)
+	State.InfJumpEnabled = false
+	State.InvisEnabled = false
 	restoreInvisibility()
+	State.NoclipEnabled = false
 	restoreNoclip()
+	State.AntiAfkEnabled = false
 	restoreClayGraphics()
 	State.FullbrightEnabled = false
 	State.PotatoEnabled = false
 	syncLighting()
 	resetFov()
+	clearToolConns()
 	for _, c in ipairs(trackedConnections) do
 		if c.Connected then c:Disconnect() end
 	end
@@ -2732,6 +2873,7 @@ trackConn(SettingsTabBtn.Activated:Connect(function() switchTab("Settings") end)
 
 trackConn(LangBtn.Activated:Connect(function()
 	State.Lang = if State.Lang == "TH" then "EN" else "TH"
+	rebuildPlayerList()
 	refreshLanguageUI()
 end))
 trackConn(MinBtn.Activated:Connect(function() MainFrame.Visible = false; MiniButton.Visible = true end))
@@ -2856,7 +2998,6 @@ trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 		if input.KeyCode == Enum.KeyCode.Escape then
 			waitingForBind = nil; refreshLanguageUI(); return
 		end
-		if input.KeyCode == Enum.KeyCode.Unknown then return end
 		local sel = waitingForBind
 		for other, key in pairs(Keybinds) do
 			if other ~= sel and key == input.KeyCode then
@@ -2867,6 +3008,8 @@ trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 		Keybinds[sel] = input.KeyCode
 		waitingForBind = nil
 		refreshLanguageUI()
+		local keyName = tostring(input.KeyCode):gsub("Enum.KeyCode%.", "")
+		setLog(tr("KeyBound") .. ": " .. keyName .. " → " .. tr(bindTextKeys[sel]), "success")
 		return
 	end
 	if gameProcessed or UserInputService:GetFocusedTextBox() then return end
@@ -2893,16 +3036,32 @@ trackConn(LocalPlayer.CharacterRemoving:Connect(function()
 	if State.InvisEnabled then restoreInvisibility() end
 	if State.NoclipEnabled then State.NoclipEnabled = false; restoreNoclip() end
 	if State.BotEnabled then stopBot() end
+	clearToolConns()
+	aimFireHeld = false
+	aimTouchHold = false
+	hitAllTouchHold = false
 	refreshLanguageUI()
 end))
 
 trackConn(LocalPlayer.CharacterAdded:Connect(function(character)
 	bindCharacterTools(character)
+	-- ซ่อนทันทีตั้งแต่เฟรมแรกที่เกิดใหม่ (DescendantAdded จะจัดการชิ้นส่วนที่โหลดตามมาทีหลัง)
+	if State.InvisEnabled then applyInvisibilityToCharacter(character) end
 	task.defer(function()
 		if cleanedUp or LocalPlayer.Character ~= character then return end
 		if State.InvisEnabled then applyInvisibilityToCharacter(character) end
 		if State.ServerInvisEnabled then fireAdmin("ServerInvis", true) end
 		if State.GodModeEnabled then fireAdmin("GodMode", true) end
+		if State.SpectateUserId then
+			local target = Players:GetPlayerByUserId(State.SpectateUserId)
+			local targetHum = if target then getHumanoid(target.Character) else nil
+			local cam = Workspace.CurrentCamera
+			if targetHum and cam then
+				cam.CameraSubject = targetHum
+			else
+				stopSpectate(true)
+			end
+		end
 		refreshLanguageUI()
 	end)
 end))
